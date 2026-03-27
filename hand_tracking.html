@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+	<meta charset="UTF-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>Hand Tracking</title>
+	<style>
+		:root {
+			--bg-1: #0a121f;
+			--bg-2: #14273f;
+			--panel: rgba(5, 13, 24, 0.7);
+			--text: #ecf4ff;
+			--hand: #ffffff;
+			--face: #ffafdb;
+		}
+
+		* {
+			box-sizing: border-box;
+		}
+
+		body {
+			margin: 0;
+			min-height: 100vh;
+			color: var(--text);
+			font-family: "Segoe UI", Arial, sans-serif;
+			background:
+				radial-gradient(1000px 600px at 8% 10%, rgba(255, 255, 255, 0.09), transparent 62%),
+				radial-gradient(1000px 700px at 95% 90%, rgba(255, 175, 219, 0.15), transparent 62%),
+				linear-gradient(140deg, var(--bg-1), var(--bg-2));
+			display: grid;
+			place-items: center;
+			padding: 20px;
+		}
+
+		.app {
+			width: min(1100px, 100%);
+			display: grid;
+			gap: 14px;
+		}
+
+		.hud {
+			background: var(--panel);
+			border: 1px solid rgba(255, 255, 255, 0.14);
+			border-radius: 14px;
+			padding: 12px 14px;
+			backdrop-filter: blur(8px);
+			display: flex;
+			flex-wrap: wrap;
+			align-items: center;
+			justify-content: space-between;
+			gap: 10px;
+		}
+
+		h1 {
+			margin: 0;
+			font-size: 1rem;
+			letter-spacing: 0.3px;
+		}
+
+		.status {
+			margin: 0;
+			font-size: 0.93rem;
+			opacity: 0.94;
+		}
+
+		.legend {
+			display: flex;
+			gap: 12px;
+			font-size: 0.9rem;
+			opacity: 0.95;
+		}
+
+		.dot {
+			display: inline-block;
+			width: 9px;
+			height: 9px;
+			border-radius: 50%;
+			margin-right: 6px;
+			vertical-align: middle;
+		}
+
+		.face-dot {
+			background: var(--face);
+			box-shadow: 0 0 8px var(--face);
+		}
+
+		.hand-dot {
+			background: var(--hand);
+			box-shadow: 0 0 8px var(--hand);
+		}
+
+		.viewer {
+			position: relative;
+			width: 100%;
+			aspect-ratio: 16 / 9;
+			border-radius: 16px;
+			overflow: hidden;
+			border: 1px solid rgba(255, 255, 255, 0.14);
+			box-shadow: 0 18px 40px rgba(0, 0, 0, 0.4);
+			background: #04070d;
+		}
+
+		video,
+		canvas {
+			position: absolute;
+			inset: 0;
+			width: 100%;
+			height: 100%;
+			object-fit: cover;
+			transform: scaleX(-1);
+		}
+
+		video {
+			opacity: 0.18;
+		}
+	</style>
+</head>
+<body>
+	<main class="app">
+		<section class="hud">
+			<h1>실시간 Hand/Face Tracking</h1>
+			<p id="status" class="status">모델 로딩 중...</p>
+			<p id="gestureLine" class="status">Gesture: -</p>
+			<div class="legend" aria-hidden="true">
+				<span><i class="dot face-dot"></i>Face</span>
+				<span><i class="dot hand-dot"></i>Hand</span>
+			</div>
+		</section>
+
+		<section class="viewer">
+			<video id="video" playsinline></video>
+			<canvas id="overlay"></canvas>
+		</section>
+	</main>
+
+	<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+	<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+	<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+	<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+
+	<script>
+		const video = document.getElementById("video");
+		const canvas = document.getElementById("overlay");
+		const ctx = canvas.getContext("2d");
+		const statusEl = document.getElementById("status");
+		const gestureLineEl = document.getElementById("gestureLine");
+
+		const state = {
+			image: null,
+			hands: [],
+			handInfos: [],
+			faces: []
+		};
+
+		function setStatus(text) {
+			statusEl.textContent = text;
+		}
+
+		function ensureCanvasSize() {
+			if (!video.videoWidth || !video.videoHeight) return;
+			if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+				canvas.width = video.videoWidth;
+				canvas.height = video.videoHeight;
+			}
+		}
+
+		function distance(a, b) {
+			const dx = a.x - b.x;
+			const dy = a.y - b.y;
+			return Math.hypot(dx, dy);
+		}
+
+		function isFingerUp(landmarks, tip, pip, mcp) {
+			return landmarks[tip].y < landmarks[pip].y && landmarks[pip].y < landmarks[mcp].y;
+		}
+
+		function isThumbOpen(landmarks) {
+			return distance(landmarks[4], landmarks[2]) > distance(landmarks[3], landmarks[2]) * 1.15;
+		}
+
+		function classifyGesture(landmarks) {
+			const thumb = isThumbOpen(landmarks);
+			const index = isFingerUp(landmarks, 8, 6, 5);
+			const middle = isFingerUp(landmarks, 12, 10, 9);
+			const ring = isFingerUp(landmarks, 16, 14, 13);
+			const pinky = isFingerUp(landmarks, 20, 18, 17);
+
+			const extendedCount = [thumb, index, middle, ring, pinky].filter(Boolean).length;
+			const okPinch = distance(landmarks[4], landmarks[8]) < 0.06;
+
+			if (okPinch && middle && ring && pinky) return "OK";
+			if (index && middle && !ring && !pinky) return "Victory";
+			if (!index && !middle && !ring && !pinky && !thumb) return "Fist";
+			if (extendedCount >= 4) return "Open Palm";
+			if (index && !middle && !ring && !pinky) return "Point";
+			return "Tracking";
+		}
+
+		function drawHandLabel(handLandmarks, label) {
+			const wrist = handLandmarks[0];
+			const x = canvas.width * (1 - wrist.x);
+			const y = Math.max(20, canvas.height * wrist.y - 14);
+
+			ctx.save();
+			// Canvas itself is mirrored for selfie view, so flip text once more to keep letters readable.
+			ctx.translate(canvas.width, 0);
+			ctx.scale(-1, 1);
+			ctx.font = "600 14px Segoe UI, Arial, sans-serif";
+			ctx.fillStyle = "#ffffff";
+			ctx.strokeStyle = "rgba(0, 0, 0, 0.75)";
+			ctx.lineWidth = 3;
+			ctx.textAlign = "center";
+			const readableX = canvas.width - x;
+			ctx.strokeText(label, readableX, y);
+			ctx.fillText(label, readableX, y);
+			ctx.restore();
+		}
+
+		function drawScene() {
+			if (!state.image) return;
+			ensureCanvasSize();
+
+			ctx.save();
+			ctx.clearRect(0, 0, canvas.width, canvas.height);
+			ctx.drawImage(state.image, 0, 0, canvas.width, canvas.height);
+
+			for (const face of state.faces) {
+				drawConnectors(ctx, face, FACEMESH_TESSELATION, {
+					color: "rgba(255, 175, 219, 0.7)",
+					lineWidth: 1
+				});
+			}
+
+			for (let i = 0; i < state.hands.length; i++) {
+				const hand = state.hands[i];
+				const handed = state.handInfos[i]?.label || "Hand";
+				const gesture = classifyGesture(hand);
+				const label = `${handed}: ${gesture}`;
+
+				drawConnectors(ctx, hand, HAND_CONNECTIONS, {
+					color: "rgba(255, 255, 255, 0.95)",
+					lineWidth: 3
+				});
+				drawLandmarks(ctx, hand, {
+					color: "#ffffff",
+					fillColor: "#ffffff",
+					radius: 2.6
+				});
+				drawHandLabel(hand, label);
+			}
+
+			ctx.restore();
+		}
+
+		const hands = new Hands({
+			locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+		});
+
+		hands.setOptions({
+			maxNumHands: 2,
+			modelComplexity: 1,
+			minDetectionConfidence: 0.65,
+			minTrackingConfidence: 0.6
+		});
+
+		hands.onResults((results) => {
+			state.image = results.image;
+			state.hands = results.multiHandLandmarks || [];
+			state.handInfos = results.multiHandedness || [];
+
+			if (!state.hands.length) {
+				gestureLineEl.textContent = "Gesture: -";
+			} else {
+				const summary = state.hands.map((hand, i) => {
+					const handed = state.handInfos[i]?.label || `Hand ${i + 1}`;
+					return `${handed} ${classifyGesture(hand)}`;
+				});
+				gestureLineEl.textContent = `Gesture: ${summary.join(" | ")}`;
+			}
+
+			drawScene();
+		});
+
+		const faceMesh = new FaceMesh({
+			locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+		});
+
+		faceMesh.setOptions({
+			maxNumFaces: 1,
+			refineLandmarks: true,
+			minDetectionConfidence: 0.65,
+			minTrackingConfidence: 0.6
+		});
+
+		faceMesh.onResults((results) => {
+			state.image = results.image;
+			state.faces = results.multiFaceLandmarks || [];
+			drawScene();
+		});
+
+		async function startTracking() {
+			try {
+				setStatus("웹캠 권한 요청 중...");
+
+				const camera = new Camera(video, {
+					width: 960,
+					height: 540,
+					onFrame: async () => {
+						await hands.send({ image: video });
+						await faceMesh.send({ image: video });
+
+						setStatus(`Live: Hand ${state.hands.length}, Face ${state.faces.length}`);
+					}
+				});
+
+				await camera.start();
+				setStatus("트래킹 시작됨");
+			} catch (error) {
+				console.error(error);
+				setStatus("웹캠 접근 실패: localhost/https에서 열고 카메라 권한을 허용해 주세요.");
+			}
+		}
+
+		startTracking();
+	</script>
+</body>
+</html>
